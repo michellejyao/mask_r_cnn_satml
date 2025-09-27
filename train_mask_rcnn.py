@@ -224,39 +224,102 @@ def collate_fn(batch):
     """Custom collate function for DataLoader."""
     return tuple(zip(*batch))
 
+class HyperspectralToRGBAdapter(nn.Module):
+    """
+    Learnable adapter layer that converts hyperspectral images to 3-channel features optimized for methane detection.
+    Uses a combination of 1x1 convolution (learnable linear combination) and optional
+    attention mechanism to intelligently reduce dimensionality from N channels to 3.
+    
+    The adapter learns which spectral bands are most useful for methane detection 
+    (typically SWIR/NIR bands where methane has strong absorption features).
+    """
+    def __init__(self, input_channels: int, use_attention: bool = True):
+        super().__init__()
+        self.input_channels = input_channels
+        self.use_attention = use_attention
+        
+        # Main dimensionality reduction: learnable linear combination
+        self.channel_reducer = nn.Conv2d(input_channels, 3, kernel_size=1, bias=False)
+        
+        # Optional: Channel attention to learn which spectral bands are most important
+        if use_attention:
+            self.attention = nn.Sequential(
+                nn.AdaptiveAvgPool2d(1),  # Global average pooling
+                nn.Conv2d(input_channels, max(input_channels // 4, 1), 1),
+                nn.ReLU(inplace=True),
+                nn.Conv2d(max(input_channels // 4, 1), input_channels, 1),
+                nn.Sigmoid()
+            )
+        
+        # Batch normalization to stabilize training
+        self.bn = nn.BatchNorm2d(3)
+        
+        # Initialize weights intelligently
+        self._initialize_weights()
+    
+    def _initialize_weights(self):
+        """
+        Initialize weights for methane detection.
+        Uses uniform initialization to let the model learn which spectral bands
+        are most useful for methane detection (typically SWIR/NIR bands).
+        """
+        with torch.no_grad():
+            # Use uniform initialization - let the model learn optimal spectral combinations
+            # Methane has strong absorption features in SWIR (~1.65μm, ~2.3μm) and NIR ranges
+            # The model will learn which bands are most important through training
+            nn.init.xavier_uniform_(self.channel_reducer.weight, gain=0.02)
+            
+            # Optional: If you know which bands correspond to methane absorption wavelengths,
+            # you could initialize those with slightly higher weights:
+            # methane_sensitive_bands = slice(12, 16)  # Adjust based on your actual SWIR bands
+            # self.channel_reducer.weight[:, methane_sensitive_bands, 0, 0] *= 1.5
+            
+            logger.info(f"Initialized hyperspectral adapter with uniform weights - model will learn optimal spectral combinations for methane detection")
+    
+    def forward(self, x):
+        # Apply channel attention if enabled
+        if self.use_attention:
+            attention_weights = self.attention(x)
+            x = x * attention_weights
+        
+        # Reduce dimensionality from N channels to 3
+        x = self.channel_reducer(x)
+        
+        # Normalize
+        x = self.bn(x)
+        
+        return x
+
+
 def get_model(num_classes: int = 2, num_input_channels: int = 3):  # background + methane plume
-    """Get Mask R-CNN model with modern torchvision."""
-    # Load pre-trained model
+    """Get Mask R-CNN model with modern torchvision and hyperspectral adapter."""
+    # Load pre-trained model with RGB weights intact
     model = detection.maskrcnn_resnet50_fpn(weights=detection.MaskRCNN_ResNet50_FPN_Weights.COCO_V1)
     
-    # Replace the first convolutional layer if we have more than 3 input channels
+    # If we have hyperspectral data, add adapter layer
     if num_input_channels != 3:
-        # Get the original first conv layer
-        original_conv = model.backbone.body.conv1
+        logger.info(f"Creating hyperspectral adapter: {num_input_channels} → 3 channels")
         
-        # Create new conv layer with correct number of input channels
-        model.backbone.body.conv1 = nn.Conv2d(
-            num_input_channels,
-            original_conv.out_channels,
-            kernel_size=original_conv.kernel_size,
-            stride=original_conv.stride,
-            padding=original_conv.padding,
-            bias=False
-        )
+        # Create adapter layer
+        adapter = HyperspectralToRGBAdapter(num_input_channels, use_attention=True)
         
-        # Initialize new weights
-        # Copy weights for first 3 channels, initialize rest with small random values
-        with torch.no_grad():
-            if num_input_channels >= 3:
-                model.backbone.body.conv1.weight[:, :3, :, :] = original_conv.weight
-                if num_input_channels > 3:
-                    # Initialize additional channels with small random values
-                    nn.init.kaiming_normal_(model.backbone.body.conv1.weight[:, 3:, :, :], mode='fan_out', nonlinearity='relu')
-            else:
-                # If less than 3 channels, use average of RGB weights
-                avg_weight = original_conv.weight.mean(dim=1, keepdim=True)
-                for i in range(num_input_channels):
-                    model.backbone.body.conv1.weight[:, i:i+1, :, :] = avg_weight
+        # Wrap the backbone with our adapter
+        original_backbone = model.backbone
+        
+        class AdaptedBackbone(nn.Module):
+            def __init__(self, adapter, backbone):
+                super().__init__()
+                self.adapter = adapter
+                self.backbone = backbone
+            
+            def forward(self, x):
+                # Convert hyperspectral to RGB-like features
+                x = self.adapter(x)
+                # Feed to original backbone (which expects 3 channels)
+                return self.backbone(x)
+        
+        model.backbone = AdaptedBackbone(adapter, original_backbone)
+        logger.info("✅ Hyperspectral adapter added to model")
     
     # Replace classifier heads for our number of classes
     in_features = model.roi_heads.box_predictor.cls_score.in_features
